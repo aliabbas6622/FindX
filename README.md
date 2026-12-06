@@ -9,6 +9,19 @@ FindX is a local-first, low-latency desktop search engine for Windows 10/11 comb
 - **EmbeddingGemma 2** via **Windows ML / ONNX Runtime** (primary) and **llama.cpp GGUF** (fallback)
 - **WinUI 3 + C#** native desktop UI communicating with **Rust (`findx-core`)** over a C ABI (`P/Invoke`) boundary
 
+## Screenshots
+
+The desktop search window (`ui/findx-ui`): native Rust + Win32, Windows 11 acrylic glass, no UI framework.
+All files shown are dummy data created for these screenshots.
+
+| Search | Actions panel (Ctrl+K) |
+|---|---|
+| ![Search results](docs/screenshots/01-search.png) | ![Actions panel](docs/screenshots/02-actions.png) |
+
+| Filter dropdown | Preview |
+|---|---|
+| ![Filter dropdown](docs/screenshots/03-filter.png) | ![Preview pane](docs/screenshots/04-preview.png) |
+
 ## Archive Contents
 
 ```text

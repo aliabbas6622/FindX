@@ -9,3 +9,13 @@ cargo run --offline --manifest-path .\ui\findx-ui\Cargo.toml
 ```
 
 This app reuses the cached `windows` crate already used by FindX and adds no package downloads.
+
+## Screenshots
+
+![FindX search](../../docs/screenshots/01-search.png)
+
+Demo mode for screenshots (indexes only a throwaway folder, separate data dir):
+
+```powershell
+$env:FINDX_DATA_DIR="C:\FindXDemoData"; $env:FINDX_ONLY_ROOT="C:\FindXDemo"; .	argeteleaseindx-ui.exe
+```

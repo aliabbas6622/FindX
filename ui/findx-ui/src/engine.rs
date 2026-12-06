@@ -784,6 +784,10 @@ fn url_encode(s: &str) -> String {
 
 /// Collects targets in priority order: Start Menu Apps -> User profile -> All fixed drives.
 fn collect_computer_targets() -> Vec<(String, PathBuf)> {
+    // Demo/screenshot mode: index only this folder (set together with FINDX_DATA_DIR).
+    if let Ok(root) = std::env::var("FINDX_ONLY_ROOT") {
+        return vec![("Demo".into(), PathBuf::from(root))];
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
 

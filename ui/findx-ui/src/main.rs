@@ -1035,6 +1035,14 @@ mod app {
                 let _ = SetBkColor(hdc, EDIT_FIELD);
                 LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
             }
+            WM_SETFOCUS => {
+                // The search EDIT is invisible and click-through, so always hand focus to it.
+                let q = STATE.with(|s| s.borrow().as_ref().map(|st| st.query_hwnd));
+                if let Some(q) = q {
+                    let _ = SetFocus(q);
+                }
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_NCHITTEST => {
                 let mut pt = POINT {
