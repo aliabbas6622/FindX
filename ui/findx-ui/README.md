@@ -17,5 +17,5 @@ This app reuses the cached `windows` crate already used by FindX and adds no pac
 Demo mode for screenshots (indexes only a throwaway folder, separate data dir):
 
 ```powershell
-$env:FINDX_DATA_DIR="C:\FindXDemoData"; $env:FINDX_ONLY_ROOT="C:\FindXDemo"; .	argeteleaseindx-ui.exe
+$env:FINDX_DATA_DIR="C:\FindXDemoData"; $env:FINDX_ONLY_ROOT="C:\FindXDemo"; .\target\release\findx-ui.exe
 ```
