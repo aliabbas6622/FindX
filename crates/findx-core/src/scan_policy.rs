@@ -9,21 +9,41 @@ const SKIPPED_ROOT_FOLDERS: &[&str] = &[
     "PROGRAM FILES",
     "PROGRAM FILES (X86)",
     "RECOVERY",
+    "PERFLOGS",
+    "MSOCACHE",
+    "CONFIG.MSI",
+    "WINDOWSAPPS",
+    "ONEDRIVETEMP",
+    "DOCUMENTS AND SETTINGS",
 ];
 
 const SKIPPED_NESTED_FOLDERS: &[&str] = &[
     ".GIT",
     ".SVN",
+    ".HG",
     "NODE_MODULES",
+    "__PYCACHE__",
+    ".VENV",
+    "VENV",
+    ".CARGO",
+    ".RUSTUP",
+    ".GRADLE",
+    ".NPM",
+    ".CACHE",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+    "CACHE",
+    "CODE CACHE",
+    "GPUCACHE",
+    "CRASHDUMPS",
 ];
 
 pub fn should_skip_path(path: &Path) -> bool {
     for component in path.components() {
         if let Component::Normal(name) = component {
-            let folded = name.to_string_lossy().to_uppercase();
-            if SKIPPED_ROOT_FOLDERS.contains(&folded.as_str())
-                || SKIPPED_NESTED_FOLDERS.contains(&folded.as_str())
-            {
+            let s = name.to_string_lossy();
+            if should_skip_relative_name(&s) {
                 return true;
             }
         }
@@ -32,9 +52,10 @@ pub fn should_skip_path(path: &Path) -> bool {
 }
 
 pub fn should_skip_relative_name(name: &str) -> bool {
-    let folded = name.to_uppercase();
-    SKIPPED_ROOT_FOLDERS.contains(&folded.as_str())
-        || SKIPPED_NESTED_FOLDERS.contains(&folded.as_str())
+    SKIPPED_ROOT_FOLDERS
+        .iter()
+        .chain(SKIPPED_NESTED_FOLDERS.iter())
+        .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
 #[cfg(test)]

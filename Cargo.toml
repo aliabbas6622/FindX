@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/findx-core"]
+members = ["crates/findx-core", "crates/findx-cli", "crates/findx-ffi"]
 resolver = "2"
 

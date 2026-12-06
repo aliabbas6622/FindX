@@ -44,8 +44,8 @@ pub fn reconcile_directory_tree(
     let generation = previous_gen + 1;
 
     tx.execute(
-        "UPDATE volumes SET reconcile_gen = ?1, last_full_scan_at = ?2 WHERE id = ?1",
-        params![generation, now_ms],
+        "UPDATE volumes SET reconcile_gen = ?1, last_full_scan_at = ?2 WHERE id = ?3",
+        params![generation, now_ms, volume_id],
     )
     .map_err(|e| e.to_string())?;
 
@@ -191,7 +191,11 @@ mod tests {
     use crate::db_repository::resolve_full_path;
     use std::fs;
 
-    const SCHEMA_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+    const SCHEMA_SQL: &str = concat!(
+        include_str!("../../../migrations/0001_init.sql"),
+        "\n",
+        include_str!("../../../migrations/0003_outbox_coalesce.sql")
+    );
 
     fn setup() -> (tempfile::TempDir, Connection, i64) {
         let dir = tempfile::tempdir().unwrap();
@@ -310,5 +314,23 @@ mod tests {
             .unwrap();
         assert_eq!(summary.pruned_entries, 0);
         assert_eq!(after_first, after_second);
+    }
+
+    #[test]
+    fn generation_is_tracked_per_volume_not_by_volume_id() {
+        // Regression: the UPDATE used `WHERE id = ?1` (the generation), so only volume 1 advanced.
+        let (dir, mut conn, _first) = setup();
+        let second = ensure_volume(&conn, "second-volume", "D:", "NTFS", "usn_journal").unwrap();
+        fs::write(dir.path().join("gone.txt"), b"x").unwrap();
+        reconcile(&mut conn, second, dir.path());
+        fs::remove_file(dir.path().join("gone.txt")).unwrap();
+
+        let summary = reconcile(&mut conn, second, dir.path());
+        assert_eq!(summary.generation, 2);
+        assert_eq!(summary.pruned_entries, 1, "deleted file on volume 2 must be pruned");
+        let scanned: Option<i64> = conn
+            .query_row("SELECT last_full_scan_at FROM volumes WHERE id = ?1", params![second], |r| r.get(0))
+            .unwrap();
+        assert!(scanned.is_some());
     }
 }

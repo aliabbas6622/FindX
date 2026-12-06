@@ -1,0 +1,13 @@
+[package]
+name = "findx-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+
+[[bin]]
+name = "findx"
+path = "src/main.rs"
+
+[dependencies]
+findx-core = { path = "../findx-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }

@@ -423,7 +423,6 @@ mod tests {
     use super::*;
 
     fn push_record(buffer: &mut Vec<u8>, name: &str, reason: u32, usn: i64) -> usize {
-        let start = buffer.len();
         let name: Vec<u16> = name.encode_utf16().collect();
         let record_length = 60 + name.len() * 2;
         buffer.extend_from_slice(&(record_length as u32).to_le_bytes());

@@ -21,6 +21,12 @@ pub struct FileIdentity {
     pub win_attributes: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct DirEntryMeta {
+    pub name: String,
+    pub identity: FileIdentity,
+}
+
 /// Converts a `SystemTime` to a Win32 FILETIME value in 100 ns ticks.
 pub fn system_time_to_filetime(time: SystemTime) -> Option<i64> {
     let duration = time.duration_since(UNIX_EPOCH).ok()?;
@@ -30,16 +36,17 @@ pub fn system_time_to_filetime(time: SystemTime) -> Option<i64> {
 
 #[cfg(windows)]
 mod platform {
-    use super::{FileIdentity, Path};
+    use super::{DirEntryMeta, FileIdentity, Path};
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE, LPARAM};
     use windows::Win32::Globalization::{LCMapStringEx, LCMAP_LOWERCASE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandleEx, FileBasicInfo, FileIdInfo, FileStandardInfo,
-        FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_STANDARD_INFO, OPEN_EXISTING,
+        CreateFileW, FileBasicInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
+        FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
     };
 
     struct OwnedHandle(HANDLE);
@@ -61,8 +68,30 @@ mod platform {
         if name.is_empty() {
             return String::new();
         }
+        // Fast path: ASCII names fold identically under LOCALE_NAME_INVARIANT.
+        if name.is_ascii() {
+            return name.to_ascii_lowercase();
+        }
+
+        const STACK_CAP: usize = 128;
+        let invariant: [u16; 1] = [0]; // LOCALE_NAME_INVARIANT
         let source: Vec<u16> = name.encode_utf16().collect();
-        let invariant: Vec<u16> = vec![0]; // LOCALE_NAME_INVARIANT
+
+        let mut stack_dest = [0u16; STACK_CAP];
+        let written = unsafe {
+            LCMapStringEx(
+                PCWSTR::from_raw(invariant.as_ptr()),
+                LCMAP_LOWERCASE,
+                &source,
+                Some(&mut stack_dest),
+                None,
+                None,
+                LPARAM(0),
+            )
+        };
+        if written > 0 {
+            return String::from_utf16_lossy(&stack_dest[..written as usize]);
+        }
 
         let required = unsafe {
             LCMapStringEx(
@@ -150,11 +179,93 @@ mod platform {
             win_attributes: basic.FileAttributes,
         })
     }
+
+    /// Reads all entries in `dir` along with 128-bit `FileId`, timestamps, size,
+    /// and attributes in 64 KiB batches using `FileIdExtdDirectoryInfo`.
+    pub fn read_directory_entries(dir: &Path) -> std::io::Result<Vec<DirEntryMeta>> {
+        let wide = wide_path(dir);
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0),
+                None,
+            )
+        }
+        .map_err(std::io::Error::from)?;
+        let handle = OwnedHandle(handle);
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut out = Vec::new();
+        let mut first = true;
+
+        loop {
+            let class = if first {
+                first = false;
+                FileIdExtdDirectoryRestartInfo
+            } else {
+                FileIdExtdDirectoryInfo
+            };
+
+            let res = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    class,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf.len() as u32,
+                )
+            };
+            if let Err(err) = res {
+                if err.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                    break;
+                }
+                return Err(std::io::Error::from(err));
+            }
+
+            let mut offset = 0usize;
+            loop {
+                let info_ptr = unsafe { buf.as_ptr().add(offset) as *const FILE_ID_EXTD_DIR_INFO };
+                let info = unsafe { &*info_ptr };
+
+                let name_units = (info.FileNameLength as usize) / 2;
+                let name_ptr = info.FileName.as_ptr();
+                let name_slice = unsafe { std::slice::from_raw_parts(name_ptr, name_units) };
+                let name = String::from_utf16_lossy(name_slice);
+
+                if name != "." && name != ".." {
+                    let is_dir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                    out.push(DirEntryMeta {
+                        name,
+                        identity: FileIdentity {
+                            win_file_id: Some(info.FileId.Identifier),
+                            creation_time_100ns: (info.CreationTime != 0)
+                                .then_some(info.CreationTime),
+                            modified_time_100ns: (info.LastWriteTime != 0)
+                                .then_some(info.LastWriteTime),
+                            size_bytes: u64::try_from(info.EndOfFile).unwrap_or(0),
+                            is_dir,
+                            win_attributes: info.FileAttributes,
+                        },
+                    });
+                }
+
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += info.NextEntryOffset as usize;
+            }
+        }
+
+        Ok(out)
+    }
 }
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{FileIdentity, Path};
+    use super::{DirEntryMeta, FileIdentity, Path};
 
     pub fn fold_name(name: &str) -> String {
         name.to_lowercase()
@@ -171,9 +282,21 @@ mod platform {
             win_attributes: 0,
         })
     }
+
+    pub fn read_directory_entries(dir: &Path) -> std::io::Result<Vec<DirEntryMeta>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(identity) = read_identity(&entry.path()) {
+                out.push(DirEntryMeta { name, identity });
+            }
+        }
+        Ok(out)
+    }
 }
 
-pub use platform::{fold_name, read_identity};
+pub use platform::{fold_name, read_directory_entries, read_identity};
 
 #[cfg(test)]
 mod tests {

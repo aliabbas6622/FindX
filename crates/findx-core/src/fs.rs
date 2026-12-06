@@ -1,6 +1,6 @@
 use crate::scan_policy::should_skip_relative_name;
-use crate::winfs::read_identity;
-use std::collections::VecDeque;
+use crate::winfs::{read_directory_entries, read_identity};
+use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,51 +16,100 @@ pub struct DiscoveredEntry {
     pub is_dir: bool,
 }
 
-/// Breadth-first directory-tree scan. Identity, timestamps, and attributes are
-/// read from a real file handle on Windows; that same pair of
-/// `(FILE_ID_128, CreationTime)` is what the repository uses to detect recycled
-/// MFT slots.
+/// Breadth-first directory-tree scan, parallelized per BFS level with
+/// batched `FileIdExtdDirectoryInfo` reads on Windows. Parents are always
+/// emitted before their children so `reconcile_directory_tree` can resolve
+/// `parent_entry_id` in a single forward pass.
 pub fn scan_directory_tree(root: &Path) -> std::io::Result<Vec<DiscoveredEntry>> {
     let mut result = Vec::new();
-    let mut queue = VecDeque::from([root.to_path_buf()]);
+    let mut current_level = vec![root.to_path_buf()];
 
-    while let Some(dir) = queue.pop_front() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
+    while !current_level.is_empty() {
+        let level_outputs: Vec<std::io::Result<(Vec<DiscoveredEntry>, Vec<PathBuf>)>> =
+            if current_level.len() == 1 {
+                vec![scan_single_dir(&current_level[0])]
+            } else {
+                current_level.par_iter().map(|dir| scan_single_dir(dir)).collect()
             };
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy().into_owned();
-            if should_skip_relative_name(&name) {
-                continue;
-            }
 
-            let path = entry.path();
-            let identity = match read_identity(&path) {
-                Ok(identity) => identity,
-                Err(_) => continue,
-            };
-            let is_dir = identity.is_dir;
-
-            result.push(DiscoveredEntry {
-                path: path.clone(),
-                name,
-                size_bytes: identity.size_bytes,
-                modified_time_100ns: identity.modified_time_100ns,
-                creation_time_100ns: identity.creation_time_100ns,
-                win_file_id: identity.win_file_id,
-                win_attributes: identity.win_attributes,
-                is_dir,
-            });
-
-            if is_dir {
-                queue.push_back(path);
+        let is_root_level = result.is_empty() && current_level.len() == 1;
+        let mut next_level = Vec::new();
+        for (idx, item) in level_outputs.into_iter().enumerate() {
+            match item {
+                Ok((entries, subdirs)) => {
+                    result.extend(entries);
+                    next_level.extend(subdirs);
+                }
+                Err(err) => {
+                    if is_root_level && idx == 0 {
+                        return Err(err);
+                    }
+                    // Unreadable subdirectory (e.g. access denied): skip subtree.
+                }
             }
         }
+        current_level = next_level;
     }
 
     Ok(result)
+}
+
+fn scan_single_dir(dir: &Path) -> std::io::Result<(Vec<DiscoveredEntry>, Vec<PathBuf>)> {
+    if let Ok(metas) = read_directory_entries(dir) {
+        let mut entries = Vec::with_capacity(metas.len());
+        let mut subdirs = Vec::new();
+        for meta in metas {
+            if should_skip_relative_name(&meta.name) {
+                continue;
+            }
+            let path = dir.join(&meta.name);
+            let is_dir = meta.identity.is_dir;
+            if is_dir {
+                subdirs.push(path.clone());
+            }
+            entries.push(DiscoveredEntry {
+                path,
+                name: meta.name,
+                size_bytes: meta.identity.size_bytes,
+                modified_time_100ns: meta.identity.modified_time_100ns,
+                creation_time_100ns: meta.identity.creation_time_100ns,
+                win_file_id: meta.identity.win_file_id,
+                win_attributes: meta.identity.win_attributes,
+                is_dir,
+            });
+        }
+        return Ok((entries, subdirs));
+    }
+
+    // Fallback for filesystems that do not support `FileIdExtdDirectoryInfo`.
+    let mut entries = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_relative_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(identity) = read_identity(&path) else {
+            continue;
+        };
+        let is_dir = identity.is_dir;
+        if is_dir {
+            subdirs.push(path.clone());
+        }
+        entries.push(DiscoveredEntry {
+            path,
+            name,
+            size_bytes: identity.size_bytes,
+            modified_time_100ns: identity.modified_time_100ns,
+            creation_time_100ns: identity.creation_time_100ns,
+            win_file_id: identity.win_file_id,
+            win_attributes: identity.win_attributes,
+            is_dir,
+        });
+    }
+    Ok((entries, subdirs))
 }
 
 #[cfg(test)]

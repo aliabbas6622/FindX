@@ -4,7 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-const SCHEMA_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+const SCHEMA_SQL: &str = concat!(
+        include_str!("../../../migrations/0001_init.sql"),
+        "\n",
+        include_str!("../../../migrations/0003_outbox_coalesce.sql")
+    );
 
 struct SimTantivy {
     disk_path: PathBuf,
@@ -532,4 +536,208 @@ fn test_09_usn_journal_discontinuity_and_reconciliation() {
         .map(|r| r.unwrap())
         .collect();
     assert_eq!(remaining, vec!["kept.rs".to_string()]);
+}
+
+#[test]
+fn test_10_real_stores_crash_replay_idempotency() {
+    use findx_core::search::{LexicalIndex, TantivyOp};
+    use findx_core::tantivy_outbox::drain_tantivy_outbox;
+    use findx_core::vector_outbox::{
+        commit_embedding_batch, drain_turbovect_outbox, TurboVectIndex, VectorIndex,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let (conn, vol_id, root_id) = setup_db(dir.path());
+    let tantivy_dir = dir.path().join("tantivy");
+    let vec_path = dir.path().join("model_256.turbovec");
+
+    // 1. Insert file + chunk -> triggers populate Tantivy outbox.
+    conn.execute(
+        "INSERT INTO file_objects (volume_id, is_dir, extract_status) VALUES (?1, 0, 'extracted')",
+        params![vol_id],
+    )
+    .unwrap();
+    let obj_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO entries (volume_id, parent_entry_id, file_object_id, name, name_folded, extension, is_dir, seen_gen, created_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, 'report.md', 'report.md', 'md', 0, 1, 100, 100)",
+        params![vol_id, root_id, obj_id],
+    )
+    .unwrap();
+    let entry_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO chunks (file_object_id, chunk_index, char_start, char_end, chunk_hash, token_count)
+         VALUES (?1, 0, 0, 24, X'01020304', 4)",
+        params![obj_id],
+    )
+    .unwrap();
+    let chunk_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO chunk_contents (chunk_id, text_content) VALUES (?1, 'quantum ledger consensus')",
+        params![chunk_id],
+    )
+    .unwrap();
+
+    // Simulate crash AFTER Tantivy commits but BEFORE pending_store_ops is deleted.
+    {
+        let mut t_idx = LexicalIndex::open(&tantivy_dir).unwrap();
+        t_idx
+            .apply_ops(&[TantivyOp::UpsertChunk {
+                chunk_id: chunk_id as u64,
+                name: "report.md".into(),
+                full_path: r"C:\report.md".into(),
+                extension: Some("md".into()),
+                content: "quantum ledger consensus".into(),
+            }])
+            .unwrap();
+    }
+
+    // Reopen real LexicalIndex and replay drain_tantivy_outbox: must be idempotent and clear outbox.
+    {
+        let mut t_idx = LexicalIndex::open(&tantivy_dir).unwrap();
+        let drained = drain_tantivy_outbox(&conn, &mut t_idx, 100).unwrap();
+        assert!(drained >= 2);
+        let hits = t_idx.search("consensus", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk_id, Some(chunk_id as u64));
+    }
+    let pending_tantivy: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_store_ops WHERE target_store = 'tantivy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_tantivy, 0);
+
+    // 2. Real TurboVectIndex (256-dim, official Matryoshka size):
+    // Simulate crash AFTER TurboVect flush (sync) BEFORE SQLite chunk_embeddings update.
+    let vec_256: Vec<f32> = (0..256).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+    {
+        let mut v_idx = TurboVectIndex::open(&vec_path, 256).unwrap();
+        v_idx.upsert(chunk_id as u64, &vec_256).unwrap();
+        v_idx.flush().unwrap();
+    }
+
+    // Reopen and run commit_embedding_batch (replays upsert + marks embedded).
+    {
+        let mut v_idx = TurboVectIndex::open(&vec_path, 256).unwrap();
+        commit_embedding_batch(&conn, 1, &mut v_idx, &[(chunk_id, vec_256.clone())], 200).unwrap();
+        let hits = v_idx.search(&vec_256, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk_id, chunk_id as u64);
+    }
+
+    // 3. Delete entry -> cascades chunk -> queues delete_vector + delete_chunk.
+    conn.execute("DELETE FROM entries WHERE id = ?1", params![entry_id])
+        .unwrap();
+
+    {
+        let mut t_idx = LexicalIndex::open(&tantivy_dir).unwrap();
+        drain_tantivy_outbox(&conn, &mut t_idx, 100).unwrap();
+        assert!(t_idx.search("consensus", 10).unwrap().is_empty());
+    }
+
+    {
+        let mut v_idx = TurboVectIndex::open(&vec_path, 256).unwrap();
+        let mut map: HashMap<i64, Box<dyn VectorIndex>> = HashMap::new();
+        map.insert(1, Box::new(v_idx));
+        let drained = drain_turbovect_outbox(&conn, &mut map, 100).unwrap();
+        assert_eq!(drained, 1);
+        let hits = map[&1].search(&vec_256, 5).unwrap();
+        assert!(hits.is_empty());
+        // Re-open from disk to confirm flush persisted the removal.
+        drop(map);
+        v_idx = TurboVectIndex::open(&vec_path, 256).unwrap();
+        assert!(v_idx.search(&vec_256, 5).unwrap().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "throughput benchmark; run in release mode with --nocapture"]
+fn bench_sqlite_upsert_and_tantivy_outbox_throughput() {
+    use findx_core::db_repository::{
+        configure_writer_connection, DiscoveredEntry as RepoEntry, FindXRepository,
+    };
+    use findx_core::search::LexicalIndex;
+    use findx_core::tantivy_outbox::drain_tantivy_outbox;
+
+    const N: usize = 5_000;
+    let dir = TempDir::new().unwrap();
+    let (mut conn, vol_id, root_id) = setup_db(dir.path());
+    configure_writer_connection(&conn).unwrap();
+
+    let t0 = std::time::Instant::now();
+    {
+        let tx = conn.transaction().unwrap();
+        let repo = FindXRepository::new(&tx);
+        for i in 0..N {
+            let entry = RepoEntry {
+                volume_id: vol_id,
+                parent_entry_id: root_id,
+                win_file_id: Some([(i as u8); 16]),
+                creation_time_100ns: Some(1000),
+                modified_time_100ns: Some(2000),
+                size_bytes: 1024,
+                is_dir: false,
+                win_attributes: 0,
+                name: format!("doc-{i:05}.md"),
+                name_folded: format!("doc-{i:05}.md"),
+                extension: Some("md".into()),
+                seen_gen: 1,
+            };
+            repo.upsert_entry(&entry, 1000).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let sqlite_elapsed = t0.elapsed();
+
+    let mut t_idx = LexicalIndex::open(&dir.path().join("tantivy")).unwrap();
+    let t1 = std::time::Instant::now();
+    let mut drained = 0usize;
+    loop {
+        let n = drain_tantivy_outbox(&conn, &mut t_idx, 512).unwrap();
+        drained += n;
+        if n == 0 {
+            break;
+        }
+    }
+    let tantivy_elapsed = t1.elapsed();
+    assert_eq!(drained, N);
+
+    eprintln!(
+        "SQLite upsert ({N} entries): {sqlite_elapsed:?} ({:.0} ops/s)",
+        N as f64 / sqlite_elapsed.as_secs_f64()
+    );
+    eprintln!(
+        "Tantivy drain ({N} ops): {tantivy_elapsed:?} ({:.0} ops/s)",
+        N as f64 / tantivy_elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+#[ignore = "throughput benchmark; run in release mode with --nocapture"]
+fn bench_scan_directory_tree_5k() {
+    use findx_core::fs::scan_directory_tree;
+
+    let dir = TempDir::new().unwrap();
+    for d in 0..100 {
+        let sub = dir.path().join(format!("dir-{d:03}"));
+        fs::create_dir(&sub).unwrap();
+        for f in 0..50 {
+            fs::write(sub.join(format!("file-{f:02}.txt")), b"x").unwrap();
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let entries = scan_directory_tree(dir.path()).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(entries.len(), 5100);
+    eprintln!(
+        "scan_directory_tree (5100 entries): {elapsed:?} ({:.0} entries/s)",
+        entries.len() as f64 / elapsed.as_secs_f64()
+    );
 }

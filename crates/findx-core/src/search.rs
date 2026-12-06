@@ -3,7 +3,7 @@ use tantivy::{
     collector::TopDocs,
     query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, TermQuery},
     schema::{IndexRecordOption, Schema, Term, Value, FAST, INDEXED, STORED, STRING, TEXT},
-    Index, IndexReader, ReloadPolicy, TantivyDocument,
+    Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument,
 };
 
 pub const KIND_ENTRY: &str = "entry";
@@ -40,10 +40,11 @@ pub enum TantivyOp {
     },
 }
 
-#[derive(Clone)]
 pub struct LexicalIndex {
     index: Index,
     reader: IndexReader,
+    writer: Option<IndexWriter>,
+    query_parser: QueryParser,
     entry_id: tantivy::schema::Field,
     chunk_id: tantivy::schema::Field,
     kind: tantivy::schema::Field,
@@ -76,32 +77,46 @@ impl LexicalIndex {
         let field = |name: &str| schema.get_field(name).map_err(|e| e.to_string());
         let reader = index
             .reader_builder()
-            .reload_policy(ReloadPolicy::OnCommitWithDelay)
+            .reload_policy(ReloadPolicy::Manual)
             .try_into()
             .map_err(|e: tantivy::TantivyError| e.to_string())?;
 
+        let entry_id = field("entry_id")?;
+        let chunk_id = field("chunk_id")?;
+        let kind = field("kind")?;
+        let name = field("name")?;
+        let full_path = field("full_path")?;
+        let extension = field("extension")?;
+        let content = field("content")?;
+        let query_parser = QueryParser::for_index(&index, vec![name, full_path, content]);
+
         Ok(Self {
-            entry_id: field("entry_id")?,
-            chunk_id: field("chunk_id")?,
-            kind: field("kind")?,
-            name: field("name")?,
-            full_path: field("full_path")?,
-            extension: field("extension")?,
-            content: field("content")?,
             index,
             reader,
+            writer: None,
+            query_parser,
+            entry_id,
+            chunk_id,
+            kind,
+            name,
+            full_path,
+            extension,
+            content,
         })
     }
 
     /// Applies a batch of ops with `delete_term` before `add_document`, then a
-    /// single durable `commit()`. The outbox rows must only be cleared after
-    /// this returns `Ok`.
+    /// single durable `commit()` and explicit reader reload. The outbox rows must
+    /// only be cleared after this returns `Ok`.
     pub fn apply_ops(&mut self, ops: &[TantivyOp]) -> Result<(), String> {
         if ops.is_empty() {
             return Ok(());
         }
 
-        let mut writer = self.index.writer(15_000_000).map_err(|e| e.to_string())?;
+        if self.writer.is_none() {
+            self.writer = Some(self.index.writer(15_000_000).map_err(|e| e.to_string())?);
+        }
+        let writer = self.writer.as_mut().expect("writer initialized above");
 
         for op in ops {
             match op {
@@ -151,6 +166,7 @@ impl LexicalIndex {
         }
 
         writer.commit().map_err(|e| e.to_string())?;
+        self.reader.reload().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -181,11 +197,8 @@ impl LexicalIndex {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
         if !parsed.text.trim().is_empty() {
-            let parser = QueryParser::for_index(
-                &self.index,
-                vec![self.name, self.full_path, self.content],
-            );
-            let text_query = parser
+            let text_query = self
+                .query_parser
                 .parse_query(parsed.text.trim())
                 .map_err(|e| e.to_string())?;
             clauses.push((Occur::Must, text_query));
@@ -219,9 +232,6 @@ impl LexicalIndex {
             Box::new(BooleanQuery::new(clauses))
         };
 
-        // The outbox worker commits before returning; reload here so a query
-        // issued right after a drain sees the new documents.
-        self.reader.reload().map_err(|e| e.to_string())?;
         let searcher = self.reader.searcher();
         let docs = searcher
             .search(&query, &TopDocs::with_limit(limit))

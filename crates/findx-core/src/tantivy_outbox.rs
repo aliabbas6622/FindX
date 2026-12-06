@@ -1,4 +1,4 @@
-use crate::db_repository::resolve_full_path;
+use crate::db_repository::resolve_full_paths_batch;
 use crate::search::{LexicalIndex, TantivyOp};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -17,10 +17,10 @@ pub fn drain_tantivy_outbox(
         return Ok(0);
     }
 
-    let rows: Vec<(i64, String, i64)> = {
+    let rows: Vec<(i64, String, i64, i64)> = {
         let mut stmt = conn
-            .prepare(
-                "SELECT id, op_type, entity_id
+            .prepare_cached(
+                "SELECT id, op_type, entity_id, seq
                  FROM pending_store_ops
                  WHERE target_store = 'tantivy'
                  ORDER BY id ASC
@@ -29,7 +29,7 @@ pub fn drain_tantivy_outbox(
             .map_err(|e| e.to_string())?;
         let mapped = stmt
             .query_map(params![batch_limit as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .map_err(|e| e.to_string())?;
         mapped
@@ -41,21 +41,114 @@ pub fn drain_tantivy_outbox(
         return Ok(0);
     }
 
-    let mut ops = Vec::with_capacity(rows.len());
-    for (op_id, op_type, entity_id) in &rows {
+    enum PendingHydration {
+        Ready(TantivyOp),
+        Entry {
+            entry_id: i64,
+            name: String,
+            extension: Option<String>,
+        },
+        Chunk {
+            chunk_id: i64,
+            entry_id: Option<i64>,
+            name: String,
+            extension: Option<String>,
+            content: String,
+        },
+    }
+
+    let mut staged = Vec::with_capacity(rows.len());
+    let mut entry_ids_to_resolve = Vec::with_capacity(rows.len());
+
+    for (op_id, op_type, entity_id, _) in &rows {
         match op_type.as_str() {
-            "upsert_entry" => ops.push(hydrate_entry_op(conn, *entity_id)?),
-            "delete_entry" => ops.push(TantivyOp::DeleteEntry {
+            "upsert_entry" => match hydrate_entry_meta(conn, *entity_id)? {
+                Some((name, extension)) => {
+                    entry_ids_to_resolve.push(*entity_id);
+                    staged.push(PendingHydration::Entry {
+                        entry_id: *entity_id,
+                        name,
+                        extension,
+                    });
+                }
+                None => staged.push(PendingHydration::Ready(TantivyOp::DeleteEntry {
+                    entry_id: *entity_id as u64,
+                })),
+            },
+            "delete_entry" => staged.push(PendingHydration::Ready(TantivyOp::DeleteEntry {
                 entry_id: *entity_id as u64,
-            }),
-            "upsert_chunk" => ops.push(hydrate_chunk_op(conn, *entity_id)?),
-            "delete_chunk" => ops.push(TantivyOp::DeleteChunk {
+            })),
+            "upsert_chunk" => match hydrate_chunk_meta(conn, *entity_id)? {
+                Some((content, entry_id, name, extension)) => {
+                    if let Some(eid) = entry_id {
+                        entry_ids_to_resolve.push(eid);
+                    }
+                    staged.push(PendingHydration::Chunk {
+                        chunk_id: *entity_id,
+                        entry_id,
+                        name: name.unwrap_or_default(),
+                        extension,
+                        content: content.unwrap_or_default(),
+                    });
+                }
+                None => staged.push(PendingHydration::Ready(TantivyOp::DeleteChunk {
+                    chunk_id: *entity_id as u64,
+                })),
+            },
+            "delete_chunk" => staged.push(PendingHydration::Ready(TantivyOp::DeleteChunk {
                 chunk_id: *entity_id as u64,
-            }),
+            })),
             other => {
                 return Err(format!(
                     "unsupported tantivy outbox op_type '{other}' (op id {op_id})"
                 ))
+            }
+        }
+    }
+
+    let resolved_paths =
+        resolve_full_paths_batch(conn, &entry_ids_to_resolve).map_err(|e| e.to_string())?;
+
+    let mut ops = Vec::with_capacity(staged.len());
+    for item in staged {
+        match item {
+            PendingHydration::Ready(op) => ops.push(op),
+            PendingHydration::Entry {
+                entry_id,
+                name,
+                extension,
+            } => {
+                if let Some(full_path) = resolved_paths.get(&entry_id) {
+                    ops.push(TantivyOp::UpsertEntry {
+                        entry_id: entry_id as u64,
+                        name,
+                        full_path: full_path.clone(),
+                        extension,
+                    });
+                } else {
+                    ops.push(TantivyOp::DeleteEntry {
+                        entry_id: entry_id as u64,
+                    });
+                }
+            }
+            PendingHydration::Chunk {
+                chunk_id,
+                entry_id,
+                name,
+                extension,
+                content,
+            } => {
+                let full_path = entry_id
+                    .and_then(|eid| resolved_paths.get(&eid))
+                    .cloned()
+                    .unwrap_or_default();
+                ops.push(TantivyOp::UpsertChunk {
+                    chunk_id: chunk_id as u64,
+                    name,
+                    full_path,
+                    extension,
+                    content,
+                });
             }
         }
     }
@@ -66,10 +159,11 @@ pub fn drain_tantivy_outbox(
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     {
         let mut del = tx
-            .prepare("DELETE FROM pending_store_ops WHERE id = ?1")
+            .prepare_cached("DELETE FROM pending_store_ops WHERE id = ?1 AND seq = ?2")
             .map_err(|e| e.to_string())?;
-        for (op_id, _, _) in &rows {
-            del.execute(params![op_id]).map_err(|e| e.to_string())?;
+        // seq guard: a row re-enqueued mid-drain has a newer seq and survives.
+        for (op_id, _, _, seq) in &rows {
+            del.execute(params![op_id, seq]).map_err(|e| e.to_string())?;
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -77,74 +171,43 @@ pub fn drain_tantivy_outbox(
     Ok(rows.len())
 }
 
-fn hydrate_entry_op(conn: &Connection, entry_id: i64) -> Result<TantivyOp, String> {
+fn hydrate_entry_meta(
+    conn: &Connection,
+    entry_id: i64,
+) -> Result<Option<(String, Option<String>)>, String> {
     let row: Option<(String, Option<String>, Option<i64>)> = conn
-        .query_row(
-            "SELECT name, extension, parent_entry_id FROM entries WHERE id = ?1",
-            params![entry_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .prepare_cached("SELECT name, extension, parent_entry_id FROM entries WHERE id = ?1")
+        .map_err(|e| e.to_string())?
+        .query_row(params![entry_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let Some((name, extension, Some(_))) = row else {
-        // The entry was deleted before the worker ran; converge by removing it.
-        return Ok(TantivyOp::DeleteEntry {
-            entry_id: entry_id as u64,
-        });
-    };
-
-    let Some(full_path) = resolve_full_path(conn, entry_id).map_err(|e| e.to_string())? else {
-        return Ok(TantivyOp::DeleteEntry {
-            entry_id: entry_id as u64,
-        });
-    };
-
-    Ok(TantivyOp::UpsertEntry {
-        entry_id: entry_id as u64,
-        name,
-        full_path,
-        extension,
+    Ok(match row {
+        Some((name, extension, Some(_))) => Some((name, extension)),
+        _ => None,
     })
 }
 
-fn hydrate_chunk_op(conn: &Connection, chunk_id: i64) -> Result<TantivyOp, String> {
-    let row: Option<(Option<String>, Option<i64>, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT cc.text_content, e.id, e.name, e.extension
-             FROM chunks c
-             LEFT JOIN chunk_contents cc ON cc.chunk_id = c.id
-             LEFT JOIN entries e
-                ON e.id = (SELECT id FROM entries
-                           WHERE file_object_id = c.file_object_id
-                           ORDER BY id LIMIT 1)
-             WHERE c.id = ?1",
-            params![chunk_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-
-    let Some((content, entry_id, name, extension)) = row else {
-        return Ok(TantivyOp::DeleteChunk {
-            chunk_id: chunk_id as u64,
-        });
-    };
-
-    let full_path = match entry_id {
-        Some(entry_id) => resolve_full_path(conn, entry_id)
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-
-    Ok(TantivyOp::UpsertChunk {
-        chunk_id: chunk_id as u64,
-        name: name.unwrap_or_default(),
-        full_path,
-        extension,
-        content: content.unwrap_or_default(),
+fn hydrate_chunk_meta(
+    conn: &Connection,
+    chunk_id: i64,
+) -> Result<Option<(Option<String>, Option<i64>, Option<String>, Option<String>)>, String> {
+    conn.prepare_cached(
+        "SELECT cc.text_content, e.id, e.name, e.extension
+         FROM chunks c
+         LEFT JOIN chunk_contents cc ON cc.chunk_id = c.id
+         LEFT JOIN entries e
+            ON e.id = (SELECT id FROM entries
+                       WHERE file_object_id = c.file_object_id
+                       ORDER BY id LIMIT 1)
+         WHERE c.id = ?1",
+    )
+    .map_err(|e| e.to_string())?
+    .query_row(params![chunk_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
     })
+    .optional()
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -153,7 +216,11 @@ mod tests {
     use crate::db_repository::DiscoveredEntry as RepoEntry;
     use crate::db_repository::FindXRepository;
 
-    const SCHEMA_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+    const SCHEMA_SQL: &str = concat!(
+        include_str!("../../../migrations/0001_init.sql"),
+        "\n",
+        include_str!("../../../migrations/0003_outbox_coalesce.sql")
+    );
     const ROOT_ENTRY_ID: i64 = 2;
     const FILE_ENTRY_ID: i64 = 3;
 
@@ -303,5 +370,78 @@ mod tests {
         .unwrap();
         assert_eq!(drain_tantivy_outbox(&conn, &mut index, 100).unwrap(), 1);
         assert_eq!(index.search("design", 10).unwrap().len(), 1);
+    }
+
+    fn rows(conn: &Connection) -> Vec<(i64, String)> {
+        conn.prepare("SELECT entity_id, op_type FROM pending_store_ops WHERE target_store='tantivy' ORDER BY entity_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn double_dir_rename_leaves_one_row_per_descendant() {
+        let conn = seeded_db();
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = LexicalIndex::open(dir.path()).unwrap();
+        drain_tantivy_outbox(&conn, &mut index, 100).unwrap();
+
+        // dir 10 under root with two children (11, 12).
+        for (id, parent, is_dir) in [(10, ROOT_ENTRY_ID, 1), (11, 10, 0), (12, 10, 0)] {
+            conn.execute(
+                "INSERT INTO entries (id, volume_id, parent_entry_id, file_object_id, name, name_folded, is_dir, seen_gen, created_at_ms, updated_at_ms)
+                 VALUES (?1, 1, ?2, 2, ?3, ?3, ?4, 1, 0, 0)",
+                params![id, parent, format!("n{id}"), is_dir],
+            )
+            .unwrap();
+        }
+        drain_tantivy_outbox(&conn, &mut index, 100).unwrap();
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let repo = FindXRepository::new(&tx);
+        repo.rename_or_move_entry(10, ROOT_ENTRY_ID, "a", "a", None, 1).unwrap();
+        repo.rename_or_move_entry(10, ROOT_ENTRY_ID, "b", "b", None, 2).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(
+            rows(&conn),
+            vec![(10, "upsert_entry".into()), (11, "upsert_entry".into()), (12, "upsert_entry".into())]
+        );
+        let seq: i64 = conn
+            .query_row("SELECT seq FROM pending_store_ops WHERE entity_id = 11", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seq, 1);
+    }
+
+    #[test]
+    fn delete_after_upsert_coalesces_to_delete() {
+        let conn = seeded_db();
+        // Seed already queued upsert_entry(3); deleting the entry must replace it.
+        conn.execute("DELETE FROM entries WHERE id = ?1", params![FILE_ENTRY_ID]).unwrap();
+        assert_eq!(rows(&conn), vec![(FILE_ENTRY_ID, "delete_entry".to_string())]);
+    }
+
+    #[test]
+    fn reenqueue_during_drain_survives_seq_guarded_delete() {
+        let conn = seeded_db();
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = LexicalIndex::open(dir.path()).unwrap();
+        // Simulated in-flight drain: it read (id, seq) before the re-enqueue.
+        let (id, seq): (i64, i64) = conn
+            .query_row("SELECT id, seq FROM pending_store_ops WHERE entity_id = ?1", params![FILE_ENTRY_ID], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        // Writer re-touches the entity while the drain is applying.
+        conn.execute("DELETE FROM entries WHERE id = ?1", params![FILE_ENTRY_ID]).unwrap();
+        // The drain finishes with its stale seq: must NOT delete the newer op.
+        let n = conn
+            .execute("DELETE FROM pending_store_ops WHERE id = ?1 AND seq = ?2", params![id, seq])
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(rows(&conn), vec![(FILE_ENTRY_ID, "delete_entry".to_string())]);
+        // A real drain then consumes it.
+        assert_eq!(drain_tantivy_outbox(&conn, &mut index, 100).unwrap(), 1);
+        assert!(rows(&conn).is_empty());
     }
 }

@@ -93,8 +93,8 @@ pub fn drain_turbovect_outbox(
     batch_limit: usize,
 ) -> Result<usize, String> {
     let mut stmt = writer_conn
-        .prepare(
-            "SELECT id, entity_id, model_id
+        .prepare_cached(
+            "SELECT id, entity_id, model_id, seq
              FROM pending_store_ops
              WHERE target_store = 'turbovect'
              ORDER BY id ASC
@@ -102,8 +102,8 @@ pub fn drain_turbovect_outbox(
         )
         .map_err(|e| e.to_string())?;
 
-    let ops: Vec<(i64, i64, i64)> = stmt
-        .query_map(params![batch_limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let ops: Vec<(i64, i64, i64, i64)> = stmt
+        .query_map(params![batch_limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -113,7 +113,7 @@ pub fn drain_turbovect_outbox(
     }
 
     let mut dirty_models = HashSet::new();
-    for (_, chunk_id, model_id) in &ops {
+    for (_, chunk_id, model_id, _) in &ops {
         if let Some(idx) = indexes.get_mut(model_id) {
             idx.remove(*chunk_id as u64)?;
             dirty_models.insert(*model_id);
@@ -130,10 +130,11 @@ pub fn drain_turbovect_outbox(
     let tx = writer_conn.unchecked_transaction().map_err(|e| e.to_string())?;
     {
         let mut del_stmt = tx
-            .prepare("DELETE FROM pending_store_ops WHERE id = ?1")
+            .prepare_cached("DELETE FROM pending_store_ops WHERE id = ?1 AND seq = ?2")
             .map_err(|e| e.to_string())?;
-        for (op_id, _, _) in &ops {
-            del_stmt.execute(params![op_id]).map_err(|e| e.to_string())?;
+        // seq guard: a row re-enqueued mid-drain survives.
+        for (op_id, _, _, seq) in &ops {
+            del_stmt.execute(params![op_id, seq]).map_err(|e| e.to_string())?;
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -161,8 +162,7 @@ pub fn commit_embedding_batch(
                 vec.len()
             ));
         }
-        // Remove first so replaying an interrupted batch never leaves stale duplicates
-        index.remove(*chunk_id as u64)?;
+        // `upsert` already removes any prior vector for `chunk_id` before inserting.
         index.upsert(*chunk_id as u64, vec)?;
     }
 
@@ -172,7 +172,7 @@ pub fn commit_embedding_batch(
     let tx = writer_conn.unchecked_transaction().map_err(|e| e.to_string())?;
     {
         let mut upd = tx
-            .prepare(
+            .prepare_cached(
                 "UPDATE chunk_embeddings
                  SET status = 'embedded', embedded_at_ms = ?1, error_message = NULL
                  WHERE model_id = ?2 AND chunk_id = ?3",

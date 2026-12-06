@@ -23,7 +23,7 @@ You are implementing **FindX**, a Windows-native hybrid desktop search engine wr
    - Compute `name_folded` in Rust using Win32 `LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, ...)` — never SQLite `NOCASE` (which only folds ASCII) or Rust `.to_lowercase()` (which diverges from NTFS Unicode case tables).
 6. **Crash-Safe Commit Ordering for External Stores:**
    - **Outbox Drain:** Apply operations to Tantivy (`delete_term` before `add_document`, then `writer.commit()`) or TurboVect (`remove`, then `flush()`) **BEFORE** executing `DELETE FROM pending_store_ops WHERE id = ?`.
-   - **Embedding Worker:** Call `turbovect.remove(chunk_id)` -> `turbovect.upsert(chunk_id, vec)` -> `turbovect.flush()` **BEFORE** committing `UPDATE chunk_embeddings SET status = 'embedded'` in SQLite.
+   - **Embedding Worker:** Call `turbovec.remove(chunk_id)` -> `turbovec.upsert(chunk_id, vec)` -> `turbovec.flush()` **BEFORE** committing `UPDATE chunk_embeddings SET status = 'embedded'` in SQLite.
    - **Chunk Deletes:** `trg_chunks_after_delete` MUST enqueue `delete_vector` for all `embedding_models` unconditionally, even if `chunk_embeddings.status = 'pending'`.
 7. **Strict Model Isolation in TurboVect:**
    - Never store vectors from different `embedding_models.id` profiles or dimensions in the same TurboVect index. Each `embedding_models` row owns a dedicated `index_path`.

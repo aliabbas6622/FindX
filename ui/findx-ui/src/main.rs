@@ -286,6 +286,9 @@ mod app {
             };
             let _ = GdiplusStartup(&mut gp_token, &gp_input, std::ptr::null_mut());
 
+            // Own taskbar identity so Windows takes the icon from our window, not a cached exe-path entry.
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!("FindX.Search"));
+
             let sys_dpi = GetDpiForSystem().max(96);
             let win_w = s(LOGICAL_W, sys_dpi);
             let win_h = s(LOGICAL_H, sys_dpi);
